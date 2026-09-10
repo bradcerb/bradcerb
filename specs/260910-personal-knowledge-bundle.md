@@ -2,199 +2,228 @@
 author: Brad Erb
 date_created: 2026-09-10
 summary: >-
-  A retrieval and belief-maintenance layer over a Karpathy-style LLM wiki. Adds
-  a fourth operation, `challenge`, to Karpathy's ingest/query/lint, and replaces
-  the linear-growth index.md with a precomputed static bundle deployed with a
-  stateless MCP Worker. Markdown in git stays the source of truth; the bundle is
-  a derived, disposable read index. Two build paths: a local CLI that spends LLM
-  tokens (ingest, challenge) and a deterministic CI build that spends none.
-  Scoped single-user first, on an architecture where multi-user is the same
-  thing repeated.
+  Storage and retrieval tools for personal knowledge, exposed to agents over
+  MCP. The platform stores documents, extracts text, indexes it, and answers
+  typed queries. It never calls an LLM. The intelligence lives in whatever agent
+  connects, guided by the Karpathy LLM Wiki pattern delivered as the MCP
+  server's instructions. One Durable Object per user, one R2 prefix per user,
+  zip drop-in for bulk import and migration, zip export for portability.
 contributors: []
-revision: 2
+revision: 3
 ---
 
-# Personal Knowledge Bundle
+# Knowledge Store for Agents
 
 ## Summary
 
-`bradcerb/kb` implements [Karpathy's LLM Wiki Pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
-faithfully: immutable `raw/`, LLM-maintained `pages/`, a `SCHEMA.md` defining
-conventions, and three operations (ingest, query, lint). It works. It is also
-about four months from breaking, and it is missing the operation that makes the
-whole thing matter.
+Revisions 1 and 2 of this spec built a wiki: a builder that called an LLM at
+ingest, a git repository as source of truth, and a static bundle for retrieval.
+That is a product for one person with a specific repository.
 
-This spec covers two changes:
+This revision builds the disk the wiki lives on. The platform provides storage,
+text extraction, indexing, and a tool surface over MCP. It never reasons about
+content. The agent that connects does ingest, synthesis, lint, and challenge,
+following the [Karpathy LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
+delivered as the server's own instructions.
 
-1. **Replace `index.md` with a precomputed static bundle.** The current
-   "read `index.md` first" instruction costs ~11,000 tokens per conversation and
-   grows linearly with the corpus. At the observed rate it becomes unusable
-   inside four months.
-2. **Add `challenge` as a first-class operation.** Karpathy's three operations
-   all act on the wiki. None of them ever check the human. Per
-   [Litt](https://www.geoffreylitt.com/2026/07/02/understanding-is-the-new-bottleneck),
-   that is the actual bottleneck: the artifact stays correct while the person's
-   mental model quietly goes stale.
+Consequences of that split:
 
-Scope is single-user. The architecture is chosen so that multi-user is the same
-system repeated per user, with no shared state to retrofit.
+- **Cost per user rounds to zero.** No LLM calls on the platform means the only
+  costs are storage and milliseconds of compute, both inside free tiers.
+- **Non-technical users need no setup.** They connect their agent. The agent
+  reads the instructions and maintains the wiki for them.
+- **No schema is privileged.** The platform indexes whatever metadata a document
+  carries. The Karpathy pattern is the default instruction set, not a
+  constraint the storage enforces.
+- **Multi-user is the architecture, not a retrofit.** One Durable Object per
+  user is the natural Cloudflare primitive and it isolates tenants at the
+  storage boundary.
 
 ## Motivation
 
-### The index breaks on a schedule
+### Agents need a disk, and the options today are bad
 
-| Metric | Today | ~12 months at current rate |
-|---|---|---|
-| Pages | 176 | ~1,050 |
-| Corpus | 1.12 MB (~287k tokens) | ~7 MB (~1.7M tokens) |
-| `index.md` | 44 KB (~11k tokens) | ~250 KB (~62k tokens) |
+Developers give agents durable context with files in git. That pattern works
+and is unavailable to anyone who cannot use git. What everyone else has:
 
-Observed rate is 176 pages over roughly two months, or ~88/month, across 107
-log entries. The orientation step alone becomes unaffordable somewhere around
-400 pages. This work happens either deliberately now or under duress later.
+- Vendor memory (auto-extracted, opaque, locked to one assistant).
+- Per-project file uploads (siloed, unstructured, no retrieval control).
+- Google Drive (stores documents, returns documents, no metadata to query).
 
-### The wiki is only reachable from one place
+None of these is a disk an agent can *maintain*. They are places an agent can
+read from. The Karpathy pattern needs a place the agent can write pages,
+update an index, append a log, and run lint against. That place does not exist
+as a hosted service for normal people.
 
-The corpus lives in git. That makes it available wherever a repo can be cloned
-and nowhere else: not from a phone, not from claude.ai, not from Cowork, not in
-a client meeting. 176 pages of synthesized thinking are currently unavailable
-in most of the moments they would be useful.
+### The pattern is proven; the substrate is the gap
 
-### The best content is the least accessible
+`bradcerb/kb` has run the pattern for two months: 176 pages, 107 logged
+operations, 30 position pages with `confidence` and `last_challenged` dates.
+The pattern works. What limits it is that it lives in a git repository, which
+means it is reachable only where a repo can be cloned and maintainable only by
+someone who knows git. Every limitation is about the disk, not the pattern.
 
-30 position pages carry `status`, `confidence`, `formed`, `last_challenged`, and
-`public_use`. Nothing can query them. "Which approved positions have not been
-challenged in 90 days" requires parsing the whole corpus by hand.
+### Sizing input
 
-### Nothing checks whether the human still understands
-
-Ingest updates the wiki. Query reads it. Lint checks the wiki's health. At
-~1.7 ingests per day, no one can recall what they concluded two months ago, and
-no operation exists to surface it.
+Observed rate is roughly 88 pages per month. At twelve months: ~1,050 pages,
+~7 MB of text, ~12,000 chunks. Raw originals (PDFs, transcripts) will be an
+order of magnitude larger than the extracted text. These numbers size the
+per-user store below.
 
 ## Requirements
 
-### Content model
+### Tenancy and storage
 
-- The three-layer model is preserved: `raw/` is immutable source of truth,
-  `pages/` is LLM-maintained curation, `SCHEMA.md` is the operating manual.
-- Git remains the source of truth for `raw/`, `pages/`, and `challenges/`. The
-  bundle is derived and MUST be reproducible from a clean checkout with no
-  network access and no API keys.
-- Frontmatter is the contract. Every page MUST carry `title`, `category`,
-  `tags`, `updated`. Position pages MUST additionally carry `status`,
-  `confidence`, `formed`, `last_challenged`, `public_use`.
-- Every page MAY carry `visibility: public | private`. Default is `public`,
-  meaning "included in the bundle". Pages marked `private`, and everything under
-  `raw/`, MUST be excluded from the bundle. This is how the existing
-  `private_context_only` / `needs_permission` boundary rules become enforceable
-  rather than advisory.
-- `sources:` frontmatter continues to name `raw/` filenames. Because `raw/` is
-  never bundled, the MCP surface MUST return the citation as a name only and
-  SHOULD state that the underlying file is available in the repository, not
-  through the API.
+- Each user MUST have exactly one Durable Object holding their index and state
+  in SQLite, and exactly one R2 prefix holding their original files.
+- Nothing MUST be shared between users. No shared tables, no shared index, no
+  cross-user query path. Isolation is a storage boundary, not a `WHERE` clause.
+- A user's entire store MUST be exportable in one operation as a zip of
+  Markdown files with YAML frontmatter plus their original uploads. The export
+  MUST be re-importable into a fresh store and produce the same documents.
 
-### Chunking
+### Documents
 
-- Pages MUST be split on Markdown heading boundaries first (H2, then H3).
-- A heading section over ~500 tokens MUST be split further on paragraph
-  boundaries into windows of ~400 tokens with ~50 tokens of overlap.
-- Each chunk's embedded text MUST be prefixed with the page title and heading
-  path (for example `Agent Capability Without Surrendering Accountability >
-  Boundaries`). The prefix is embedded but not returned as chunk text.
-- Frontmatter MUST be stripped from chunk text and carried as chunk metadata.
-- Chunk IDs MUST be stable across rebuilds when content is unchanged (hash of
-  `page_path` + heading path + normalized text), so caches survive rebuilds.
+- A document is a text body plus a metadata object. The body is Markdown. The
+  metadata is arbitrary JSON.
+- The platform MUST reserve a small set of metadata keys for its own use and
+  MUST index all other keys as opaque, queryable values:
 
-### The bundle
+| Reserved key | Set by | Purpose |
+|---|---|---|
+| `path` | Client or import | Unique identifier within the store, slash-separated (for example `pages/positions/agent-accountability.md`) |
+| `title` | Client or extraction | Display name; weighted highest in keyword search |
+| `content_hash` | Platform | SHA-256 of body; drives idempotency |
+| `created`, `updated` | Platform | Timestamps |
+| `source_file` | Import | R2 key of the original upload, if any |
+| `embedding_model` | Platform | Model that produced this document's vectors, or null |
 
-- The builder MUST emit a self-contained static bundle: a manifest, chunk text,
-  chunk vectors, a keyword index, and a frontmatter index.
-- The bundle MUST be servable as plain files with no database and no
-  always-on compute beyond the stateless request handler.
-- The bundle MUST be reproducible: same commit in, byte-identical bundle out.
-  The embedding model is pinned by exact revision to make this true.
-- **The bundle is the export.** There is no proprietary state. Deleting the
-  service loses nothing but a rebuild.
-- Bundle output MUST be written outside the Obsidian vault (or gitignored) so
-  the vault is untouched.
+- Everything else in metadata (`category`, `tags`, `status`, `confidence`,
+  `last_challenged`, `public_use`, anything a future schema invents) MUST be
+  indexed for typed query without the platform knowing what it means.
+- Frontmatter in an uploaded Markdown file MUST be parsed into metadata on
+  import and re-emitted as frontmatter on export.
 
-### Retrieval surface
+### Import
 
-- Retrieval is exposed over MCP (streamable HTTP). A minimal UI reading the same
-  bundle is optional and out of v1.
-- `get_overview` MUST be declared a prerequisite of every search tool, and MUST
-  be the only source of valid filter values. It MUST fit in ~500 tokens.
-- Search MUST be hybrid: BM25 over chunk text plus cosine over chunk vectors,
-  fused by reciprocal rank fusion, with `semantic_ratio` weighting the blend.
-- Search results MUST be chunk-level and MUST carry document identity
-  (`page_path`, `chunk_id`, `heading`) so the agent can escalate to the page.
-- `get_page` MUST accept an optional `heading` argument returning one section,
-  and MUST return an outline (headings with token counts) when the full page
-  exceeds ~4,000 tokens and no heading was requested. The largest page today is
-  ~9,500 tokens; returning it whole on every call defeats the purpose.
-- Every empty result MUST echo the filters that were applied, including any the
-  server supplied, and name `get_overview` as where real values come from.
-- Filter values MUST NOT be pre-validated. An unknown value is sent as given and
-  the empty result stands, with the echo above as the recovery path.
-- Multiple values for one filter field are OR. No tool may emit a repeated
-  filter parameter.
-- Every response MUST carry `build_id` so a client can detect a stale cache.
-- The retrieval surface MUST be read-only. Writes go through the CLI, never
-  through the agent-facing API.
+- A user MUST be able to upload a single file or a zip archive.
+- Zip import MUST preserve archive paths as document `path` values, so a
+  dropped Obsidian vault or Notion export lands with its structure intact.
+- The platform MUST extract text from: `.md`, `.txt`, `.html`, `.pdf`,
+  `.docx`, `.vtt`, `.srt`, `.json`. Unknown types MUST be stored in R2 and
+  recorded as a document with an empty body and a `source_file`, so nothing
+  silently disappears.
+- Import MUST be idempotent on content: a file whose `content_hash` matches an
+  existing document at the same `path` is a no-op. Same path, different hash
+  is an update. This is what makes "re-drop the zip" behave as sync.
+- Zip import MUST run asynchronously via a queue and MUST stream archive
+  entries rather than buffering the archive in memory. Progress MUST be
+  queryable.
+- v1 accepts uploads to 100 MB. Larger archives are deferred to multipart.
+- Import MUST NOT call an LLM. Extraction is parsing, not reasoning.
+
+### Index
+
+- Every document MUST be chunked deterministically: split on Markdown heading
+  boundaries (H2, then H3); sections over ~500 tokens split further on paragraph
+  boundaries into ~400-token windows with ~50 tokens of overlap. Each chunk
+  records its heading path.
+- Keyword search MUST use SQLite FTS5 with column weighting: `title` highest,
+  heading path next, body lowest. This is always on and has no external
+  dependency.
+- Semantic search is optional per user, on by default. When on:
+  - Embeddings MUST be computed asynchronously after the write commits, so no
+    write ever waits on inference.
+  - The model identifier MUST be stored with every vector, so changing models
+    is a background re-embed rather than a schema break.
+  - Vectors MUST live in the user's Durable Object, not in a shared vector
+    store. At ~12,000 chunks, brute-force cosine is milliseconds.
+- Hybrid results MUST be fused by reciprocal rank fusion, with a
+  `semantic_ratio` parameter weighting the blend. When embeddings are off or
+  not yet computed for a chunk, search degrades to keyword-only for that chunk
+  rather than failing.
+
+### Tool surface
+
+The MCP server MUST expose these tools and nothing that calls an LLM.
+
+**Orientation**
+
+| Tool | Purpose |
+|---|---|
+| `get_overview` | Store shape: document count, chunk count, every metadata key seen with its value vocabulary and counts, embedding status, last activity. Declared prerequisite of every search tool and the only source of valid filter values. Budget ~600 tokens. |
+
+**Read**
+
+| Tool | Purpose |
+|---|---|
+| `search` | `query`, optional `filter` (metadata equality, OR within a key), `semantic_ratio`, `limit`. Returns chunks with `path`, `heading`, `score`, and the document's metadata. |
+| `get_document` | Full body and metadata by `path`, or one section by `heading`. Returns an outline when the document exceeds ~4,000 tokens and no heading was requested. |
+| `query_metadata` | Typed query over metadata only. Equality, `in`, and comparison on dates and numbers. No text search involved. This is the tool that answers "positions not challenged in 90 days." |
+| `list_recent` | Documents changed since a timestamp, and the tail of the log. |
+
+**Write**
+
+| Tool | Purpose |
+|---|---|
+| `put_document` | Create or replace a document by `path`. Body and metadata. Returns the new `content_hash`. Chunking and keyword indexing happen synchronously; embedding is enqueued. |
+| `patch_metadata` | Update metadata keys on an existing document without touching the body. This is how `last_challenged` gets bumped. |
+| `delete_document` | Remove a document and its chunks. Original upload in R2 is kept unless `purge_source` is set. |
+| `append_log` | Append an entry to the store's operation log with an `operation` tag and free text. The log is a document too and is searchable. |
+
+**Import and export**
+
+| Tool | Purpose |
+|---|---|
+| `import_status` | Progress of an in-flight zip import: files seen, imported, skipped as unchanged, failed with reasons. |
+| `request_export` | Produce a zip of the whole store and return a time-limited download URL. |
+
+Binary upload itself is an HTTP endpoint (or the UI), not an MCP tool, because
+MCP is the wrong channel for a 100 MB file. The tool surface reports on it.
+
+- Every response MUST carry the store's `revision` (a monotonic counter bumped
+  on every write) so a client can detect that its cached overview is stale.
+- Every empty search result MUST echo the filters applied and name
+  `get_overview` as the source of valid values. Filters are never
+  pre-validated; an unknown value is sent as given and the empty result stands.
+
+### Instructions
+
+- The MCP server MUST return the default instruction set in the `initialize`
+  response's `instructions` field, and MUST also expose it via a
+  `get_instructions` tool for clients that ignore `initialize`.
+- The default instruction set is the Karpathy LLM Wiki pattern, generalized
+  from `bradcerb/kb` `SCHEMA.md`, expressed against the tools above. It is a
+  separate document (`skills/llm-wiki/SKILL.md`) and is treated as content, not
+  code: editing it never requires a deploy.
+- A user MAY replace the instruction set for their store. The platform stores
+  it as a document at a reserved path and serves whatever is there.
+- The platform MUST NOT enforce anything the instructions say. Categories,
+  frontmatter contracts, and the four operations are conventions the agent
+  follows. Only the reserved metadata keys are enforced.
 
 ### Authentication
 
-- The MCP endpoint MUST require authentication. A read-only endpoint over a
-  personal corpus with no auth is a public copy of the corpus.
-- v1 MUST accept a static bearer token (sufficient for Claude Code and any
-  client that sends headers).
-- v1.5 SHOULD add OAuth so claude.ai and Claude Desktop custom connectors can
-  connect without header configuration.
-
-### Ingest
-
-- Ingest MUST remain a single step for the user: point at a file, get pages.
-- Ingest MUST NOT require the user to author anything. Synthesis is produced
-  automatically and presented for reaction, not requested as homework.
-- Ingest MUST show what it is about to file before filing it, and accept a
-  redirect.
-- Ingest MUST be idempotent on source content: re-ingesting an unchanged raw
-  file is a no-op, detected by content hash recorded in the source page.
-- Ingest is the only metered cost in the system. It MUST run locally with the
-  user's own API key and MUST NOT run in CI.
-
-### Challenge
-
-- `challenge` is a first-class operation alongside ingest, query, and lint.
-- A challenge MUST be produced automatically by ingest when a new source
-  contradicts an existing position. It MUST cite the position, the contradicting
-  chunk, the source, and the position's `formed` and `last_challenged` dates.
-- A challenge MUST be produced on staleness: a position whose
-  `last_challenged` exceeds a per-status threshold surfaces for review.
-- Challenges MUST be stored as Markdown files under `challenges/` with
-  frontmatter (`position`, `source`, `chunk_id`, `kind`, `status`, `created`),
-  so they are visible in Obsidian, versioned in git, and included in the bundle.
-- Resolving a challenge is a write and therefore happens through the CLI, which
-  MUST update the position's `last_challenged`, MAY change `status` or
-  `confidence`, MUST append a dated history entry to the position (never
-  silently overwrite), and MUST set the challenge's `status` to `resolved`.
-- Open challenges MUST be queryable as a list, so "what needs my attention" is
-  one call.
+- Every MCP request MUST be authenticated and scoped to exactly one user's
+  store.
+- v1 MUST support OAuth so that claude.ai and Claude Desktop custom connectors
+  work without header configuration. Bearer tokens MUST also be supported for
+  Claude Code, scripts, and development.
+- There is no unauthenticated surface. A store with no auth is a public copy of
+  someone's notes.
 
 ### Out of scope, deliberately
 
-- Multi-user auth, billing, onboarding, and any normie-facing UX. Single-user
-  first. The architecture does not foreclose these; this spec does not build
-  them.
-- Writing to the wiki through MCP. Agents read; the CLI writes.
-- Replacing Obsidian. The vault must keep working untouched.
-- A hierarchy-management UI. Folders are a human affordance and a filter facet,
-  not the retrieval mechanism.
-- A reranking stage. Hybrid search with fusion is enough at this corpus size;
-  revisit if the golden-query eval (below) shows misses.
-- Litt's interactive micro-worlds. The quiz variant of `challenge` is a
-  candidate follow-up, not v1.
+- Any LLM call on the platform, for any reason. Synthesis, summarization,
+  contradiction detection, and quiz generation are the connecting agent's job.
+- Git sync. Zip drop-in with content hashing covers the v1 need.
+- A UI beyond an upload page, an import progress view, and an export button.
+- Sharing between users or any multi-user store.
+- Reranking. Hybrid search with fusion is enough at this scale; a golden-query
+  eval decides otherwise.
+- Sub-document access control. Everything in a store belongs to its one user.
+  Boundary rules about confidential material are the agent's instructions to
+  follow, not the platform's to enforce.
 
 ## Design
 
@@ -202,349 +231,313 @@ no operation exists to surface it.
 
 ```mermaid
 flowchart LR
-    subgraph local [Local CLI, spends tokens]
-        raw[raw/] --> ingest[kb ingest]
-        ingest -->|writes| pages[pages/]
-        ingest -->|writes| chal[challenges/]
-        resolve[kb resolve] -->|writes| pages
-        resolve -->|writes| chal
+    user[User] -->|drops file or zip| upload[Upload endpoint]
+    upload --> r2[(R2: user prefix)]
+    upload --> q[Queue]
+    q --> extract[Extractor Worker]
+    extract -->|text + metadata| do
+    subgraph do [Durable Object per user, SQLite]
+        docs[documents]
+        chunks[chunks + FTS5]
+        vecs[vectors]
+        log[log]
     end
-    subgraph ci [CI, deterministic, no keys]
-        pages --> build[kb build]
-        chal --> build
-        build --> bundle[(bundle/)]
-        bundle --> deploy[wrangler deploy]
-    end
-    deploy --> worker[Worker: MCP + static assets]
-    worker --> agent[Any MCP client]
+    do -->|enqueue| embed[Embed job, Workers AI]
+    embed -->|vectors| vecs
+    agent[Any MCP client] <-->|OAuth| mcp[MCP Worker]
+    mcp <--> do
+    mcp -->|instructions| agent
 ```
 
-Two build paths, kept strictly separate. The local CLI is the only thing that
-calls an LLM and the only thing that writes to git. CI is deterministic,
-key-free, and produces a byte-identical bundle from a given commit. This split
-is what makes the reproducibility requirement achievable and keeps API keys out
-of CI entirely.
+Nothing in this diagram calls a language model. The Workers AI node computes
+embeddings, which is indexing; it is optional and can be switched off per user.
 
-### Bundle format
+### Durable Object schema
 
+```sql
+create table documents (
+  path            text primary key,
+  title           text,
+  body            text not null,
+  metadata        text not null,        -- JSON, everything non-reserved
+  content_hash    text not null,
+  source_file     text,                 -- R2 key or null
+  embedding_model text,                 -- null until embedded
+  created         text not null,
+  updated         text not null
+);
+
+create table chunks (
+  chunk_id     text primary key,        -- hash(path, heading_path, text)
+  path         text not null references documents(path) on delete cascade,
+  ordinal      integer not null,
+  heading_path text,
+  text         text not null
+);
+
+create virtual table chunks_fts using fts5(
+  title, heading_path, text,
+  content='', tokenize='porter unicode61'
+);
+
+create table vectors (
+  chunk_id text primary key references chunks(chunk_id) on delete cascade,
+  model    text not null,
+  dims     integer not null,
+  vec      blob not null                -- float32 or int8, per model
+);
+
+create table metadata_index (           -- one row per (path, key, value)
+  path  text not null,
+  key   text not null,
+  value text not null,                  -- stringified; typed compare in code
+  primary key (path, key, value)
+);
+
+create table log (
+  id        integer primary key,
+  at        text not null,
+  operation text not null,
+  text      text not null
+);
+
+create table imports (
+  import_id text primary key,
+  started   text not null,
+  finished  text,
+  seen      integer default 0,
+  imported  integer default 0,
+  skipped   integer default 0,
+  failed    text                        -- JSON array of {file, reason}
+);
+
+create table store_meta (
+  key   text primary key,
+  value text
+);                                      -- revision, embeddings_enabled, instructions_path
 ```
-bundle/
-  manifest.json        overview payload, filter vocabularies, counts, build_id
-  chunks.jsonl         {chunk_id, page_path, heading, category, tags, text}
-  vectors.bin          int8-quantized, 384-dim, row order matches chunks.jsonl
-  keyword.json         serialized BM25 index over chunk text
-  frontmatter.json     one record per page, all frontmatter fields, typed
-  pages/               markdown, for get_page (public pages only)
-  challenges/          markdown, for list_challenges
-```
 
-Sizing against the 12-month projection (~1,050 pages, ~12,000 chunks):
+`metadata_index` is the table that makes the store schema-agnostic and
+`query_metadata` fast. Every non-reserved key on every document is exploded
+into rows. A query for `category = position AND last_challenged < 2026-06-12`
+is two index lookups and an intersection, with no knowledge of what a
+"position" is.
 
-| Component | Size |
-|---|---|
-| `vectors.bin` (12,000 x 384 int8) | ~4.6 MB |
-| `chunks.jsonl` | ~2 MB |
-| `keyword.json` | ~1.5 MB |
-| `frontmatter.json` | ~0.5 MB |
-| `pages/` | ~7 MB |
-| `manifest.json` | ~15 KB |
-| **Total** | **~16 MB, roughly half that gzipped** |
+### Import pipeline
 
-Brute-force cosine over 12,000 int8 vectors is single-digit milliseconds. No
-vector database is warranted at this scale and adding one would be the single
-largest unforced cost in the system. Quantization to int8 is a size choice for
-the deploy artifact, not a performance necessity; if the per-asset size limit
-of the hosting platform allows it, float16 is simpler and equally fast.
+1. Upload lands in R2 at `{user}/uploads/{upload_id}/{filename}`.
+2. A queue message carries `{user, upload_id, kind: file | zip}`.
+3. The extractor Worker opens the object as a stream. For a zip, it iterates
+   entries with a streaming unzip; for a file, the entry is the file.
+4. Per entry: skip directories and hidden files; pick an extractor by
+   extension; produce `{path, title, body, metadata}`. Markdown frontmatter
+   becomes metadata. PDF, DOCX, VTT, SRT, HTML become plain text with the
+   original kept as `source_file`.
+5. Hash the body. Call the user's DO with `upsert(document)`. The DO compares
+   the hash at that path and returns `unchanged | created | updated`.
+6. The DO chunks, indexes FTS5 synchronously, explodes metadata, bumps
+   `revision`, appends a log entry, and enqueues an embed job if embeddings
+   are on.
+7. The extractor updates the `imports` row as it goes. `import_status` reads
+   it.
+
+Extraction is deterministic. The same file produces the same document on
+every run, which is what makes step 5 meaningful.
+
+### Embedding job
+
+A queue consumer batches chunk texts (prefixed with title and heading path),
+calls Workers AI with the pinned model, and writes vectors with the model ID.
+If Workers AI is unavailable, the job retries with backoff and search stays
+keyword-only for those chunks in the meantime. Switching embeddings off deletes
+the `vectors` rows; switching on re-enqueues every chunk.
 
 ### `get_overview` response
 
-Replaces `index.md` as the orientation step. Budget: ~500 tokens.
-
 ```json
 {
-  "build_id": "2026-09-10T14:22:01Z/6aa154a",
-  "pages": 1047,
+  "revision": 4127,
+  "documents": 1047,
   "chunks": 11893,
-  "updated": "2026-09-10",
-  "categories": {
-    "sources": 612, "positions": 84, "topics": 141, "clients": 44,
-    "systems": 31, "brands": 9, "people": 18, "projects": 71,
-    "decisions": 22, "ideas": 15
+  "embeddings": {"enabled": true, "model": "bge-small-en-v1.5", "pending": 0},
+  "last_activity": "2026-09-10T14:22:01Z",
+  "metadata_keys": {
+    "category": {"sources": 612, "positions": 84, "topics": 141, "...": 0},
+    "status":   {"held": 61, "revised": 15, "retired": 8},
+    "public_use": {"private": 52, "candidate": 24, "approved": 8},
+    "tags": {"ai-agents": 88, "church-digital-strategy": 41, "...": 0}
   },
-  "tags_top": ["ai-agents", "church-digital-strategy", "..."],
-  "position_status": {"held": 61, "revised": 15, "retired": 8},
-  "public_use": {"private": 52, "candidate": 24, "approved": 8},
   "open_challenges": 7,
-  "routing": {
-    "positions": "What Brad believes. Query by status/confidence/staleness with query_frontmatter; do not semantic-search these first.",
-    "sources": "Ingest byproducts. Semantic search only, never read whole.",
-    "topics": "Durable synthesis. Start here for 'what do I know about X'."
-  }
+  "instructions_path": "_system/instructions.md"
 }
 ```
 
-The `routing` block is the load-bearing part. It is the same idea as Rock's
-knowledge base overview: three stores answering three kinds of question, where
-picking wrong fails silently rather than loudly.
+`metadata_keys` is computed from `metadata_index`, so it reflects whatever
+schema the agent is actually using. If a user's agent invents a `mood` key,
+`mood` shows up here with its vocabulary. `open_challenges` is a convenience
+count of documents where `category = challenge AND status = open`, and is
+zero for anyone not using that convention.
 
-### MCP tools
+### The default instructions
 
-| Tool | Purpose |
+`skills/llm-wiki/SKILL.md` is the Karpathy pattern generalized from
+`bradcerb/kb` `SCHEMA.md` and expressed against this tool surface:
+
+| Operation | What the agent does with the tools |
 |---|---|
-| `get_overview` | Prerequisite for everything. Corpus shape, filter vocabularies, routing rules. |
-| `search` | `query`, optional `category[]`, `tags[]`, `semantic_ratio` (0 to 1, default 0.5), `limit` (default 8). Hybrid BM25 + cosine, RRF fused. Returns chunks with `page_path`, `heading`, `score`. |
-| `get_page` | Full markdown by `page_path`, or one section by `heading`. Returns an outline instead of the body when the page is large and no heading was given. |
-| `query_frontmatter` | Typed query over frontmatter. `category=position, public_use=approved, last_challenged_before=2026-06-12`. No embeddings involved. |
-| `list_challenges` | Open challenges, newest first, with the position, the triggering evidence, and the source. |
+| **Ingest** | `search` for existing pages the new source touches; `get_document` on the closest ones; write or update pages with `put_document`; write a source summary page; `append_log`. Before writing a position-adjacent page, `search` for held positions that the source might contradict and, if found, write a challenge document. |
+| **Query** | `get_overview` first; `search` or `query_metadata` by routing rule; `get_document` to escalate; answer with citations to `path`s; offer to file durable answers as pages. |
+| **Lint** | `query_metadata` for orphan candidates and stale dates; `search` for near-duplicate titles; propose fixes; `append_log`. |
+| **Challenge** | `query_metadata(category=position, last_challenged < threshold)` for staleness; `query_metadata(category=challenge, status=open)` for the queue; on resolution, `patch_metadata` to bump `last_challenged` and `put_document` to append a dated history entry. |
 
-Five tools. `query_frontmatter` is the one no competing product can offer,
-because no competing product stores beliefs as typed records.
+The categories, the frontmatter contract, the position record fields, and the
+boundary rules for confidential material all come from `SCHEMA.md`, made
+generic (no references to Brad, Triumph, or specific clients). This document
+is content. Changing it is a `put_document` to a reserved path, not a deploy.
 
-### Contradiction detection
+### Technology
 
-Cosine similarity finds *related* text, not *opposed* text. Detecting a
-contradiction requires a judgment step, so the mechanism is retrieve-then-judge:
+**TypeScript throughout**, one toolchain for the MCP Worker, the extractor,
+and the embed consumer.
 
-1. After a new source is chunked and embedded, take the union of the top 3
-   position pages by similarity for each new chunk, capped at 8 candidate
-   positions per source.
-2. Make one LLM call per source with structured output: the source text, the
-   candidate positions (title, body, `confidence`), and a schema returning, per
-   position, `verdict: supports | contradicts | unrelated`, a one-sentence
-   reason, and the quoted span from the source.
-3. Each `contradicts` verdict becomes a file in `challenges/` with
-   `kind: contradiction`.
-
-One call per ingest, not one per chunk-pair. Candidate retrieval is free (it
-reuses the bundle vectors); the judgment is the only cost.
-
-### Challenge triggers
-
-| Trigger | Fires when | Produces |
+| Concern | Choice | Notes |
 |---|---|---|
-| Contradiction | Ingest judgment returns `contradicts` | Challenge citing position, chunk, source, dates |
-| Staleness | `last_challenged` older than threshold by status | Challenge with `kind: stale` |
-| Citation pressure | A position appears in search results N times in a window without being challenged (requires opt-in query logging) | Challenge with `kind: pressure` |
-| Quiz (follow-up) | Manual or scheduled | "State the strongest objection to this position" |
+| Runtime | Cloudflare Workers | Free tier covers a personal user many times over |
+| Per-user state | Durable Objects with SQLite storage | The per-user database, managed. Verify the current per-object storage ceiling against the sizing below |
+| Agent framework | Cloudflare `agents` SDK, `McpAgent` | A Durable-Object-backed MCP server is its flagship pattern; use it rather than wiring the transport by hand |
+| MCP protocol | `@modelcontextprotocol/sdk`, streamable HTTP | Via `McpAgent` |
+| Auth | `@cloudflare/workers-oauth-provider` | Turns the Worker into an OAuth server for claude.ai and Claude Desktop connectors; bearer tokens alongside |
+| Originals | R2 | Zero egress. One prefix per user |
+| Async work | Cloudflare Queues | Import and embed jobs. Verify free-tier eligibility and limits |
+| Embeddings | Workers AI, `@cf/baai/bge-small-en-v1.5` (384 dims), pinned | Off switch per user. `bge-m3` if multilingual matters later |
+| Streaming unzip | `fflate` or `@zip.js/zip.js` | Entry-by-entry, no whole-archive buffering |
+| PDF text | `unpdf` | Workers-compatible; verify on scanned PDFs (no OCR in v1) |
+| DOCX text | Parse `word/document.xml` from the DOCX zip directly | Avoids Node-only libraries; DOCX is a zip |
+| VTT / SRT | Small hand-written parser | Strip timestamps, keep speaker labels as headings when present |
+| Frontmatter | `gray-matter` or equivalent | Parse on import, emit on export |
 
-Initial staleness thresholds: `held` 180 days, `candidate` 90 days, `revised`
-120 days. These are starting guesses to be tuned against how often challenges
-turn out to be worth the interruption.
+**Alternatives considered:** a single container on Fly.io with per-user SQLite
+files is the same architecture without Cloudflare's primitives, at roughly
+$5/month with no scale-to-zero. It is the fallback if Workers limits bite. A
+Node.js server with Postgres is a different and worse architecture: shared
+tables, a bill, and tenant isolation by `WHERE` clause.
 
-Contradiction detection is the one worth building first. It runs on data that
-already exists, and if it surfaces even two real contradictions across the
-existing 30 positions, the operation has proven itself.
+### Sizing per user
 
-### Retrieval quality eval
-
-A `golden.jsonl` of 20 to 30 questions, each with the `page_path` that should
-answer it, lives in the repo. `kb eval` runs them against the bundle and reports
-hit@5 and mean reciprocal rank. This is the only way to know whether a chunking
-or `semantic_ratio` change helped, and it turns "search feels worse" into a
-number. Target: hit@5 above 0.85 before any tuning is considered done.
-
-### Technology choices
-
-**Language: TypeScript throughout.** One language for the CLI, the builder, and
-the Worker. The MCP SDK is first-class in TypeScript, it is the language that
-runs on the free edge tier below, and it is already the language of Rock's
-Obsidian framework. Splitting into Python for the builder and TypeScript for the
-server would double the toolchain for a weekend project.
-
-**Repository layout.** A separate `bradcerb/kb-tools` repo, pnpm workspace,
-three packages:
-
-| Package | Runs | Contains |
+| Item | 12-month projection | Comfortable within |
 |---|---|---|
-| `core` | Node and Workers | Chunking, bundle format, hybrid search, frontmatter query. No I/O, no LLM. |
-| `cli` | Node 22, local | `kb ingest`, `kb build`, `kb challenge`, `kb resolve`, `kb eval`. Only package that imports the Anthropic SDK. |
-| `mcp` | Cloudflare Workers | The five tools over `core`, reading the bundle from static assets. |
+| Documents | ~1,050 | SQLite, trivially |
+| Extracted text | ~7 MB | DO storage |
+| Chunks | ~12,000 | FTS5, trivially |
+| Vectors (12,000 x 384 x float32) | ~18 MB | DO storage; int8 halves it twice over if needed |
+| `metadata_index` rows | ~10,000 | Trivial |
+| Originals in R2 | ~100 MB to 1 GB | R2 free tier is 10 GB |
 
-Keeping `core` free of I/O is what lets the same search code run in the CLI
-eval and in the Worker.
-
-**Embeddings: local, in the builder, via `@huggingface/transformers`** running
-`BAAI/bge-small-en-v1.5` (384-dim) as ONNX, pinned to an exact model revision.
-Embedding 12,000 chunks on a laptop is a few minutes and costs nothing, which is
-what makes CI key-free and the free tier genuinely free. A hosted embedding API
-is a one-line swap if quality ever warrants it.
-
-**Hybrid search: Orama** (`@orama/orama`), which does BM25 and vector search in
-one library, serializes its index to a file, and runs unchanged in Node and
-Workers. If its vector path proves immature, the fallback is MiniSearch for
-BM25 plus a ~30-line cosine scan over `vectors.bin`; RRF fusion is trivial either
-way. Verify current library state before committing.
-
-**LLM: `@anthropic-ai/sdk`.** Two roles:
-
-| Role | Model | Why |
-|---|---|---|
-| Ingest synthesis (source to pages) | `claude-opus-5` | Quality of the page is the product. Adaptive thinking on. Structured output for the filing plan so the "show before you file" step is a typed object, not parsed prose. |
-| Contradiction judgment | `claude-sonnet-5` | An LLM-judge role with a fixed schema; the cheaper current-generation model is appropriate. Structured output for the per-position verdicts. |
-
-Backfilling contradiction checks across the existing 90 sources against 30
-positions is a one-time job; run it through the Message Batches API at half
-price. Use `output_config.format` for structured outputs and
-`thinking: {type: "adaptive"}`; do not use `budget_tokens` or assistant
-prefill, both of which are rejected on current models.
-
-**MCP server: `@modelcontextprotocol/sdk`** with streamable HTTP transport on
-Cloudflare Workers, using Cloudflare's Workers MCP template as the starting
-point. Auth v1 is a bearer token checked in the Worker. Auth v1.5 is
-`@cloudflare/workers-oauth-provider`, which turns the Worker into an OAuth
-server so claude.ai and Claude Desktop custom connectors can connect.
-
-**Hosting: Cloudflare Workers with Static Assets.** The bundle deploys *with*
-the Worker as static assets, so there is no separate storage fetch and no
-cold-start download: the request handler opens the manifest and index from
-assets, caches parsed structures per isolate keyed by `build_id`, and answers.
-`wrangler deploy` is the entire release process. Free tier limits (requests per
-day, CPU time per request, per-asset size) comfortably cover one user; verify
-the current per-asset size ceiling against `vectors.bin` and split the file if
-needed.
-
-**CI: GitHub Actions in `bradcerb/kb`.** On push to main: check out, run
-`kb build`, run `kb eval` (fail the build if hit@5 regresses below target),
-then `wrangler deploy`. The only secret is `CLOUDFLARE_API_TOKEN`. No Anthropic
-key exists in CI by construction.
-
-**UI: none in v1.** Agents are the interface. If one is ever wanted, it is a
-static HTML page served from the same Worker calling the same `core` functions.
-
-**Obsidian: unchanged.** `challenges/` is plain Markdown with frontmatter and
-shows up in the vault like any other folder. Bundle output is gitignored.
+Brute-force cosine over 12,000 vectors inside the DO is single-digit
+milliseconds. Nothing here approaches a limit that would justify a shared
+vector database.
 
 ### Cost model
 
-Search costs nothing. Hosting rounds to zero. The only line items are LLM calls
-in the local CLI, at first-party API list prices:
+| Item | Cost |
+|---|---|
+| Workers requests | Free tier (100k/day) covers a personal user hundreds of times over |
+| Durable Object storage and requests | Inside free or near-free allowances at this size; verify current pricing |
+| R2 storage and operations | Free tier 10 GB, zero egress |
+| Queues | Verify free-tier eligibility; volumes here are tiny |
+| Workers AI embeddings | ~12,000 chunks a year is well inside the free daily allowance |
+| LLM calls | **Zero.** The platform makes none. The user's agent spends the user's tokens. |
 
-| Operation | Model | Approx. tokens | Approx. cost |
-|---|---|---|---|
-| Ingest one ~10k-token source (synthesis) | `claude-opus-5` | 15k in, 3k out | ~$0.15 |
-| Contradiction judgment for that source | `claude-sonnet-5` | 12k in, 1k out | ~$0.03 |
-| **Per source ingested** | | | **~$0.20** |
-| At the observed 88 sources/month | | | **~$18/month** |
-| One-time backfill, 90 sources, via Batches | | | ~$1 |
-
-That $18 is the whole bill, it is paid to Anthropic rather than to any hosting
-provider, and it is proportional to how much is actually being learned. Effort
-can be lowered on synthesis for short or routine sources if cost ever matters.
+For a single user the bill is zero. For a thousand users it is a Workers Paid
+plan plus storage, still cents per user per month, because the expensive part
+(reasoning) never runs here.
 
 ## Verification Steps
 
-1. `kb build` against `bradcerb/kb` at a clean checkout, with no network and no
-   API keys, emits a bundle; running it twice on the same commit produces
-   byte-identical output.
-2. `get_overview` response is under 600 tokens and its category counts match a
-   direct count of public pages on disk. No `private` page and nothing from
-   `raw/` appears anywhere in the bundle.
-3. `kb eval` reports hit@5 of at least 0.85 on the golden set.
-4. A search that would previously have required reading three whole source
-   pages (~28,700 tokens observed worst case) returns usable chunks under
-   3,000 tokens.
-5. `get_page` on the largest page (~9,500 tokens) with no `heading` returns an
-   outline, and with a `heading` returns only that section.
-6. `query_frontmatter` answers "approved positions not challenged in 90 days"
-   in one call, and the result matches a manual grep of the frontmatter.
-7. A deliberately contradictory source is ingested; exactly one challenge file
-   appears in `challenges/` naming the correct position and quoting the
-   contradicting span. Re-ingesting the same file is a no-op.
-8. `kb resolve` on that challenge updates `last_challenged`, appends a dated
-   history entry without overwriting the prior view, and marks the challenge
-   resolved. The next build reflects all three.
-9. The MCP endpoint rejects a request with no bearer token and answers one with
-   a valid token.
-10. The bundle directory is deleted and rebuilt from git with no data loss, and
-    Obsidian opens the vault with no new or missing files it did not already know.
+1. Two users' stores are provably isolated: a `search` in one never returns a
+   document from the other, and the DO IDs and R2 prefixes differ.
+2. Dropping the `bradcerb/kb` vault as a zip imports 176 documents with paths,
+   titles, and frontmatter intact; `get_overview` shows `category` with the
+   same counts as the folders on disk. Dropping the same zip again reports
+   176 skipped and 0 imported.
+3. A PDF, a DOCX, and a VTT upload each produce a document with a non-empty
+   body and a `source_file` pointing at the original in R2.
+4. `put_document` followed immediately by `search` finds the new text by
+   keyword before its embedding exists; after the embed job runs, a paraphrase
+   query also finds it.
+5. Turning embeddings off empties `vectors` and search still works; turning
+   them on re-enqueues every chunk.
+6. `query_metadata(category=position, last_challenged < 90 days ago)` matches a
+   manual grep of the imported frontmatter.
+7. `get_document` on the largest page returns an outline with no `heading` and
+   a single section with one.
+8. `initialize` returns the instruction set; an agent following it can perform
+   an ingest, a query, and a challenge resolution using only the documented
+   tools.
+9. `request_export` produces a zip; importing it into a fresh store yields
+   identical documents and metadata.
+10. A request with no credentials is rejected; OAuth from a claude.ai custom
+    connector and a bearer token from Claude Code both succeed.
 
 ## Considered but Rejected
 
-### A vector database
-Rejected on scale. 12,000 chunks brute-forces in milliseconds. A managed vector
-DB adds a bill, a network hop, an operational dependency, and a migration story,
-in exchange for nothing at this corpus size. Revisit above roughly 500k chunks,
-which at the current rate is decades away.
+### Running an LLM on the platform (revisions 1 and 2)
+Rejected. It made the platform the author of the wiki and put the cost of
+reasoning on the operator. Moving intelligence to the connecting agent is what
+makes the service free to run, schema-neutral, and portable across assistants.
 
-### A live search server with a database
-Rejected. Precomputing makes the read path a static file, which is what makes
-hosting effectively free, self-hosting trivial, and export a non-event. The
-database would exist only to be a database.
+### Git as source of truth (revisions 1 and 2)
+Rejected for this product. Git is the right substrate for one developer and
+the wrong one for anyone else. Zip import and export preserve everything git
+provided that users care about: portability, structure, and the ability to
+leave.
 
-### Hosted embeddings
-Rejected for v1 in favor of a local ONNX model. The cost is tiny either way
-(cents per full rebuild), but a local model is what lets CI run with no keys and
-lets the free/self-host path be actually free. Swap later if retrieval quality
-demands it; the eval will say.
+### A static bundle (revision 2)
+Rejected. It solved a problem this architecture does not have. The Durable
+Object is already per-user, already cheap, and already the index; there is
+nothing to precompute.
 
-### Python for the builder
-Rejected. It has the richer embedding ecosystem, but the same models run fine
-via Transformers.js, and a two-language stack doubles the toolchain for a
-weekend project while blocking the edge deployment path.
+### A shared vector database (Vectorize, Pinecone, or similar)
+Rejected. Vectors live in the user's DO. At ~12,000 chunks per user, brute
+force is milliseconds, and a shared store would be the only component that
+crossed the tenant boundary.
 
-### C# / .NET
-Rejected despite being the day-job stack. The .NET MCP SDK exists, but hosting
-a .NET service near-free means a container rather than an edge function, and
-the local embedding story is weaker. If Workers limits ever bite, a Fly.io
-container is the fallback, and at that point .NET becomes viable again.
+### FTS5 only, no embeddings
+Not rejected, demoted to a per-user switch. Keyword search over disciplined
+Karpathy-pattern pages is genuinely good. Embeddings earn their place because
+the querier is an agent that does not know the user's vocabulary. Users who
+want a store with no inference of any kind can have one.
 
-### Managed RAG services (AutoRAG, Vectara, LlamaCloud, hosted file search)
-Rejected. They are the fastest route to a demo and the slowest route to owning
-the one part of the system that matters. Their per-document pricing fights the
-free tier, and their retrieval is a black box the golden eval cannot tune.
+### Unzipping in the browser before upload
+Rejected for v1. It simplifies the server but breaks the promise of "drop a
+zip"; the queue-based streaming import is not much harder and keeps the UX
+honest.
 
-### A reranking stage
-Deferred. A cross-encoder in the Worker is too heavy for the free tier and an
-LLM rerank adds latency to every query. Hybrid search with RRF should be enough
-at this size; the eval decides.
+### Enforcing the Karpathy schema in storage
+Rejected. It would make `bradcerb/kb`'s conventions the only conventions. The
+schema is instructions the agent follows; the platform enforces reserved keys
+and nothing else.
 
-### Keeping `index.md` as the orientation step
-Rejected. It grows linearly with the corpus and is already ~11k tokens. It stays
-as a human-readable artifact rendered from `frontmatter.json`, but agents read
-`get_overview`.
-
-### Making the user author conclusions
-Rejected on evidence. `decisions/` and `ideas/` have zero pages after two months
-of near-daily use by the person who wrote the schema. Categories requiring
-deliberate authoring do not fill. Synthesis is generated and presented for
-reaction instead.
-
-### Treating hierarchy as the retrieval mechanism
-Rejected. Folders do not make search fast; chunking, frontmatter, and summaries
-do. Flattening the corpus while keeping frontmatter would perform identically.
-Hierarchy stays as a human affordance and a source of filter facets.
-
-### Competing with Google Drive on storage cost or search latency
-Rejected as a positioning error. Drive is free, subsidized, and fast. The
-defensible claims are fewer tokens to a correct answer, and answering questions
-Drive cannot take at all (`query_frontmatter`).
-
-### Writes over MCP
-Rejected. A read-only agent surface keeps the blast radius small and means the
-bundle can be treated as immutable. Ingest and resolve are separate,
-human-initiated CLI paths that write to git.
-
-### No authentication on a personal endpoint
-Rejected. It was listed as out of scope in revision 1; that was wrong. A
-read-only endpoint over a personal corpus with no auth is a public copy of the
-corpus. A bearer token is a few lines and non-negotiable.
+### Sub-document access control or sharing
+Deferred. Everything in a store belongs to one user. Sharing is a real future
+feature and a different spec.
 
 ## Related
 
-- [Karpathy, LLM Wiki Pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) (the three operations this extends)
-- [Litt, Understanding is the new bottleneck](https://www.geoffreylitt.com/2026/07/02/understanding-is-the-new-bottleneck) (the gap `challenge` fills)
-- `bradcerb/kb` `SCHEMA.md` (the existing operating manual; this spec adds a fourth operation to its Operations section and a `visibility` field to its frontmatter convention)
-- Rock's `CommunityKnowledgeBaseSkill` spec, `specs/completed/ai/260817-ai-agent-community-knowledge-base-skill.md` (overview-first routing, filter vocabularies, chunk-plus-document identity)
+- [Karpathy, LLM Wiki Pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) (the default instruction set)
+- [Litt, Understanding is the new bottleneck](https://www.geoffreylitt.com/2026/07/02/understanding-is-the-new-bottleneck) (why `challenge` is in the instructions)
+- `bradcerb/kb` `SCHEMA.md` (source of the default instructions, to be generalized into `skills/llm-wiki/SKILL.md`)
+- Rock's `CommunityKnowledgeBaseSkill` spec (overview-first routing, server-supplied filter vocabularies, chunk-plus-document identity)
 
 ## Revision history
 
-- **r2 (2026-09-10).** Review pass. Added: chunking strategy, keyword index in
-  the bundle, hybrid search with RRF, `get_page` outline mode for large pages,
-  `visibility` frontmatter and hard exclusion of `raw/` from the bundle,
-  authentication as a requirement (was wrongly out of scope), ingest
-  idempotency, `challenges/` as the storage location, resolve as a CLI write
-  path, the two-path build (local CLI spends tokens, CI spends none),
-  retrieve-then-judge mechanism for contradiction detection, a golden-query
-  eval, technology choices, and a cost model. Corrected verification step 8
-  (r1) which described a stateless origin that did not exist.
+- **r3 (2026-09-10).** Architecture change. The platform is storage and tools;
+  the agent is the intelligence. Replaced git-as-source-of-truth and the static
+  bundle with one Durable Object per user plus an R2 prefix. Removed every
+  platform-side LLM call. Added write tools to the MCP surface, zip import with
+  content-hash idempotency, deterministic text extraction, embeddings as an
+  async per-user toggle, the Karpathy pattern as MCP `instructions`, and OAuth
+  in v1. Cost model now rounds to zero.
+- **r2 (2026-09-10).** Review pass on r1: chunking, hybrid search, auth,
+  privacy, two-path build, contradiction mechanism, eval, technology, cost.
 - **r1 (2026-09-10).** Initial draft.
